@@ -540,19 +540,103 @@ const brandColorsSchema = z
 // ── Composed job schema ──────────────────────────────────────────
 
 /**
- * "Geheime info": extra content a vacancy opts in to share with candidates via
- * the Nutzy WhatsApp bot and the unlisted /geheim page. Omit the key to keep
- * the feature off for this job (no WhatsApp button, /geheim 404s).
+ * Copy a job may write for one WhatsApp message instead of Nutzy's default.
+ * Body text only: the bot always adds the apply link, buttons and tracking
+ * itself. Placeholders: {naam} (candidate's first name, may be empty),
+ * {vacature} (job title), {bedrijf} (company name), {groet} ("Goedemorgen",
+ * "Hoi" or "Goedenavond", by the time it is sent). Any other `{…}` is a typo.
  */
-const secretInfoSchema = z
+const whatsAppCopy = z
+  .string()
+  .trim()
+  .min(1)
+  .max(700)
+  .refine((text) => !/\{(?!(?:naam|vacature|bedrijf|groet)\})[^}]*\}/.test(text), {
+    message: "Unknown placeholder: use only {naam}, {vacature}, {bedrijf} or {groet}",
+  });
+
+/**
+ * "Wat de vacature niet zegt" (was "geheime info"): extra content a vacancy opts in to share with candidates via
+ * the Nutzy WhatsApp bot and the unlisted /extra page. Omit the key to keep
+ * the feature off for this job (no WhatsApp button, /extra 404s).
+ *
+ * The keys follow the WhatsApp flow in send order (T0 = the candidate's first
+ * message). Every `custom*` field is optional: leave it out and the bot sends
+ * Nutzy's default copy for that message.
+ *
+ * | Key                            | Sent                                   | Also on /extra |
+ * | ------------------------------ | -------------------------------------- | --------------- |
+ * | `message1Welcome`              | right away                             | hero            |
+ * | `message2OfficePhotos`         | T0 + 2.5 h (skipped without photos)    | gallery         |
+ * | `message3TipsAndPermission`    | T0 + 20 h                              | tips            |
+ * | `message4ReadyToApplyReminder` | T0 + 23 h, only after "Ja, graag"      | –               |
+ * | `message5NoCvNeededReminder`   | T0 + 47 h, only after "Ja, graag"      | –               |
+ * | `message6GoodEnoughReminder`   | T0 + 71 h, only after "Ja, graag"      | –               |
+ * | `message7LastChanceReminder`   | T0 + 95 h, only after "Ja, graag"      | –               |
+ * | `extraPageVideo`              | never sent through WhatsApp            | video           |
+ *
+ * After applying, the flow stops after message 3 (messages 4-7 are reminders
+ * to apply).
+ */
+const notInVacancySchema = z
   .object({
-    /** Opening line of the WhatsApp message and the /geheim page header. */
-    intro: z.string().optional(),
-    tips: z.array(z.string()).default([]),
-    /** Cloudflare Images UUIDs (or absolute URLs); WhatsApp sends the first 3. */
-    images: z.array(imageRef).default([]),
-    /** Shown on the /geheim page only, never sent through WhatsApp. */
-    video: z
+    /** Message 1, right away: welcome + the first fact + apply link. */
+    message1Welcome: z
+      .object({
+        /** The first thing the vacancy text doesn't tell ("👀 Niet in de vacature: …"). Also the /extra page hero. */
+        firstFact: z.string().trim().min(1),
+        /** Replaces the default welcome (before applying). */
+        customText: whatsAppCopy.optional(),
+        /** Replaces the default welcome for a candidate who already applied. */
+        customTextAfterApplying: whatsAppCopy.optional(),
+      })
+      .strict(),
+    /** Message 2, T0 + 2.5 h: photo carousel (max 10). Skipped without photos. */
+    message2OfficePhotos: z
+      .object({
+        /** Cloudflare Images UUIDs (or absolute URLs). Also the /extra gallery. */
+        photos: z.array(imageRef).min(1),
+        /** Replaces the default caption above the carousel. */
+        customCaption: whatsAppCopy.optional(),
+      })
+      .strict()
+      .optional(),
+    /** Message 3, T0 + 20 h: application tips + "may I message you again?" (Ja/Nee). */
+    message3TipsAndPermission: z
+      .object({
+        /** Shown as a ✅ list in WhatsApp and on the /extra page. */
+        applicationTips: z.array(z.string().trim().min(1)).default([]),
+        /** Replaces the default opening above the tips. */
+        customText: whatsAppCopy.optional(),
+        /** Replaces "Mag ik je de komende dagen nog een paar keer appen over deze vacature?". */
+        customPermissionQuestion: whatsAppCopy.optional(),
+        /** Replaces the default opening for a candidate who already applied (no question then). */
+        customTextAfterApplying: whatsAppCopy.optional(),
+      })
+      .strict()
+      .optional(),
+    /** Message 4, T0 + 23 h: "Klaar om te solliciteren?" (+ applicant count, added by the bot). */
+    message4ReadyToApplyReminder: z
+      .object({ customText: whatsAppCopy.optional() })
+      .strict()
+      .optional(),
+    /** Message 5, T0 + 47 h: no cv needed, applying takes a minute. */
+    message5NoCvNeededReminder: z
+      .object({ customText: whatsAppCopy.optional() })
+      .strict()
+      .optional(),
+    /** Message 6, T0 + 71 h: you don't need to know everything yet. */
+    message6GoodEnoughReminder: z
+      .object({ customText: whatsAppCopy.optional() })
+      .strict()
+      .optional(),
+    /** Message 7, T0 + 95 h: last message, "Interesse tonen" button. */
+    message7LastChanceReminder: z
+      .object({ customText: whatsAppCopy.optional() })
+      .strict()
+      .optional(),
+    /** Shown on the /extra page only, never sent through WhatsApp. */
+    extraPageVideo: z
       .object({
         src: z.string().describe("Relative video filename, not a UUID"),
         subtitle: z.string().optional(),
@@ -623,8 +707,8 @@ export const jobSchema = z
      */
     faq: z.array(faqItemSchema).optional(),
 
-    /** Opt-in "geheime info" for this vacancy; omitted = feature off. */
-    secretInfo: secretInfoSchema.optional(),
+    /** Opt-in "Wat de vacature niet zegt" for this vacancy; omitted = feature off. */
+    notInVacancy: notInVacancySchema.optional(),
 
     vacationDays: z.number().optional(),
     promises: z.array(z.string()).default([]),
@@ -692,4 +776,4 @@ export const companySchema = z
   .strict();
 
 export type CompanyFrontmatter = z.infer<typeof companySchema>;
-export type SecretInfo = z.infer<typeof secretInfoSchema>;
+export type NotInVacancy = z.infer<typeof notInVacancySchema>;
