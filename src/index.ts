@@ -539,112 +539,225 @@ const brandColorsSchema = z
 
 // ── Composed job schema ──────────────────────────────────────────
 
+// ── WhatsApp flows ───────────────────────────────────────────────
+
 /**
- * Copy a job may write for one WhatsApp message instead of Nutzy's default.
- * Body text only: the bot always adds the apply link, buttons and tracking
- * itself. Placeholders: {naam} (candidate's first name, may be empty),
- * {vacature} (job title), {bedrijf} (company name), {groet} ("Goedemorgen",
- * "Hoi" or "Goedenavond", by the time it is sent). Any other `{…}` is a typo.
+ * Placeholders a WhatsApp message may use. The bot fills them in at send time:
+ *
+ * - `{naam}`: the candidate's first name (when unknown, the placeholder and the space before it disappear)
+ * - `{vacature}`: the job title
+ * - `{bedrijf}`: the company name
+ * - `{groet}`: "Goedemorgen", "Hoi" or "Goedenavond", by the time it is sent
+ * - `{link}`: the apply form, tagged so applying from WhatsApp is attributed to this message
+ * - `{sollicitanten}`: "Pas 3 mensen hebben gesolliciteerd! …"; the whole paragraph disappears when the count is unknown
+ *
+ * Any other `{…}` is a typo.
  */
-const whatsAppCopy = z
+export const WHATSAPP_PLACEHOLDERS = [
+  "naam",
+  "vacature",
+  "bedrijf",
+  "groet",
+  "link",
+  "sollicitanten",
+] as const;
+
+const unknownPlaceholder = new RegExp(
+  `\\{(?!(?:${WHATSAPP_PLACEHOLDERS.join("|")})\\})[^}]*\\}`,
+);
+
+/** One paragraph of a message body. */
+const whatsAppParagraph = z
   .string()
   .trim()
   .min(1)
-  .max(700)
-  .refine((text) => !/\{(?!(?:naam|vacature|bedrijf|groet)\})[^}]*\}/.test(text), {
-    message: "Unknown placeholder: use only {naam}, {vacature}, {bedrijf} or {groet}",
+  .refine((text) => !unknownPlaceholder.test(text), {
+    message: `Unknown placeholder: use only ${WHATSAPP_PLACEHOLDERS.map((p) => `{${p}}`).join(", ")}`,
   });
 
 /**
- * "Wat de vacature niet zegt" (was "geheime info"): extra content a vacancy opts in to share with candidates via
- * the Nutzy WhatsApp bot and the unlisted /extra page. Omit the key to keep
- * the feature off for this job (no WhatsApp button, /extra 404s).
+ * A quick-reply button. `action` is what the bot does on a tap:
  *
- * The keys follow the WhatsApp flow in send order (T0 = the candidate's first
- * message). Every `custom*` field is optional: leave it out and the bot sends
- * Nutzy's default copy for that message.
- *
- * | Key                            | Sent                                   | Also on /extra |
- * | ------------------------------ | -------------------------------------- | --------------- |
- * | `message1Welcome`              | right away                             | hero            |
- * | `message2OfficePhotos`         | T0 + 2.5 h (skipped without photos)    | gallery         |
- * | `message3TipsAndPermission`    | T0 + 20 h                              | tips            |
- * | `message4ReadyToApplyReminder` | T0 + 23 h, only after "Ja, graag"      | –               |
- * | `message5NoCvNeededReminder`   | T0 + 47 h, only after "Ja, graag"      | –               |
- * | `message6GoodEnoughReminder`   | T0 + 71 h, only after "Ja, graag"      | –               |
- * | `message7LastChanceReminder`   | T0 + 95 h, only after "Ja, graag"      | –               |
- * | `extraPageVideo`              | never sent through WhatsApp            | video           |
- *
- * After applying, the flow stops after message 3 (messages 4-7 are reminders
- * to apply).
+ * - `optIn`: the candidate may be messaged again; every message after this one waits for this tap
+ * - `optOut`: no more messages (only next to `optIn`)
+ * - `doubt`: no reply, the next message comes on schedule
+ * - `stop`: no more messages
  */
-const notInVacancySchema = z
+const whatsAppReplyButton = z
   .object({
-    /** Message 1, right away: welcome + the first fact + apply link. */
-    message1Welcome: z
-      .object({
-        /** The first thing the vacancy text doesn't tell ("👀 Niet in de vacature: …"). Also the /extra page hero. */
-        firstFact: z.string().trim().min(1),
-        /** Replaces the default welcome (before applying). */
-        customText: whatsAppCopy.optional(),
-        /** Replaces the default welcome for a candidate who already applied. */
-        customTextAfterApplying: whatsAppCopy.optional(),
-      })
-      .strict(),
-    /** Message 2, T0 + 2.5 h: photo carousel (max 10). Skipped without photos. */
-    message2OfficePhotos: z
-      .object({
-        /** Cloudflare Images UUIDs (or absolute URLs). Also the /extra gallery. */
-        photos: z.array(imageRef).min(1),
-        /** Replaces the default caption above the carousel. */
-        customCaption: whatsAppCopy.optional(),
-      })
-      .strict()
-      .optional(),
-    /** Message 3, T0 + 20 h: application tips + "may I message you again?" (Ja/Nee). */
-    message3TipsAndPermission: z
-      .object({
-        /** Shown as a ✅ list in WhatsApp and on the /extra page. */
-        applicationTips: z.array(z.string().trim().min(1)).default([]),
-        /** Replaces the default opening above the tips. */
-        customText: whatsAppCopy.optional(),
-        /** Replaces "Mag ik je de komende dagen nog een paar keer appen over deze vacature?". */
-        customPermissionQuestion: whatsAppCopy.optional(),
-        /** Replaces the default opening for a candidate who already applied (no question then). */
-        customTextAfterApplying: whatsAppCopy.optional(),
-      })
-      .strict()
-      .optional(),
-    /** Message 4, T0 + 23 h: "Klaar om te solliciteren?" (+ applicant count, added by the bot). */
-    message4ReadyToApplyReminder: z
-      .object({ customText: whatsAppCopy.optional() })
-      .strict()
-      .optional(),
-    /** Message 5, T0 + 47 h: no cv needed, applying takes a minute. */
-    message5NoCvNeededReminder: z
-      .object({ customText: whatsAppCopy.optional() })
-      .strict()
-      .optional(),
-    /** Message 6, T0 + 71 h: you don't need to know everything yet. */
-    message6GoodEnoughReminder: z
-      .object({ customText: whatsAppCopy.optional() })
-      .strict()
-      .optional(),
-    /** Message 7, T0 + 95 h: last message, "Interesse tonen" button. */
-    message7LastChanceReminder: z
-      .object({ customText: whatsAppCopy.optional() })
-      .strict()
-      .optional(),
-    /** Shown on the /extra page only, never sent through WhatsApp. */
-    extraPageVideo: z
-      .object({
-        src: z.string().describe("Relative video filename, not a UUID"),
-        subtitle: z.string().optional(),
-      })
-      .strict()
-      .optional(),
+    /** The button text, max 20 characters (Meta). */
+    reply: z.string().trim().min(1).max(20),
+    action: z.enum(["optIn", "optOut", "doubt", "stop"]),
   })
   .strict();
+
+/** A link button. `to`: `apply` = the apply form (tagged per message), `extra` = the /extra page. */
+const whatsAppUrlButton = z
+  .object({
+    /** The button text, max 20 characters (Meta). */
+    url: z.string().trim().min(1).max(20),
+    to: z.enum(["apply", "extra"]),
+  })
+  .strict();
+
+/** Meta's caps: the body of an interactive message or a media caption, and a plain text message. */
+const INTERACTIVE_BODY_MAX = 1024;
+const TEXT_BODY_MAX = 4096;
+const PARAGRAPH_BREAK = "\n\n";
+
+/**
+ * One WhatsApp message, built like WhatsApp builds it: an optional header
+ * (image or video), the body, an optional footer, and buttons or a carousel.
+ * What the JSON says is what the candidate sees; the bot adds nothing.
+ *
+ * | Fields                     | Sent as                                   |
+ * | -------------------------- | ----------------------------------------- |
+ * | `body`                     | text message                              |
+ * | `header` + `body`          | image / video message, body as caption    |
+ * | `body` + `buttons`         | interactive message (optional `header`)   |
+ * | `body` + `cards` + url btn | carousel, the link button on every card   |
+ */
+export const whatsAppMessageSchema = z
+  .object({
+    /**
+     * Hours after T0 (the candidate's first message; after applying through
+     * WhatsApp: the moment they applied). The first message of a flow is `0`
+     * and goes out right away; later ones wait for the next send slot
+     * (08:00, 12:30, 19:00 Amsterdam).
+     */
+    at: z.number().min(0),
+    /** Image (Cloudflare Images UUID or URL) or video (ebnd.nl filename or URL; mp4, max 16 MB). */
+    header: z
+      .union([
+        z.object({ image: z.string().trim().min(1), alt: z.string().optional() }).strict(),
+        z.object({ video: z.string().trim().min(1) }).strict(),
+      ])
+      .optional(),
+    /** The text, one entry per paragraph: the bot puts an empty line between them. */
+    body: z.array(whatsAppParagraph).min(1),
+    /** Small grey line under the body, max 60 characters. Only with `buttons`. */
+    footer: z.string().trim().min(1).max(60).optional(),
+    /** 2-10 swipeable images (Cloudflare Images UUID or URL). Needs one url button, no `header`. */
+    cards: z
+      .array(z.object({ image: z.string().trim().min(1), alt: z.string().optional() }).strict())
+      .min(2)
+      .max(10)
+      .optional(),
+    /** Up to 3 reply buttons, or exactly 1 link button. */
+    buttons: z
+      .union([z.array(whatsAppReplyButton).min(1).max(3), z.array(whatsAppUrlButton).length(1)])
+      .optional(),
+  })
+  .strict()
+  .superRefine((message, ctx) => {
+    const hasUrlButton = message.buttons?.some((button) => "url" in button) ?? false;
+    if (message.header && message.cards) {
+      ctx.addIssue({ code: "custom", path: ["cards"], message: "Use either `header` or `cards`, not both" });
+    }
+    if (message.cards && !hasUrlButton) {
+      ctx.addIssue({ code: "custom", path: ["buttons"], message: "`cards` need exactly one url button" });
+    }
+    if (message.footer && !message.buttons) {
+      ctx.addIssue({ code: "custom", path: ["footer"], message: "A footer only shows on a message with buttons" });
+    }
+    const replies = message.buttons?.flatMap((button) => ("reply" in button ? [button.reply] : [])) ?? [];
+    if (new Set(replies).size !== replies.length) {
+      ctx.addIssue({ code: "custom", path: ["buttons"], message: "Button texts must differ" });
+    }
+    const max = message.buttons || message.cards || message.header ? INTERACTIVE_BODY_MAX : TEXT_BODY_MAX;
+    const length = message.body.join(PARAGRAPH_BREAK).length;
+    if (length > max) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["body"],
+        message: `Body is ${length} characters, WhatsApp allows ${max} here`,
+      });
+    }
+  });
+
+type WhatsAppMessageInput = z.infer<typeof whatsAppMessageSchema>;
+
+const actionsOf = (message: WhatsAppMessageInput) =>
+  message.buttons?.flatMap((button) => ("action" in button ? [button.action] : [])) ?? [];
+
+function checkTiming(list: WhatsAppMessageInput[], key: string, ctx: z.RefinementCtx) {
+  if (list[0] && list[0].at !== 0) {
+    ctx.addIssue({ code: "custom", path: [key, 0, "at"], message: "The first message goes out right away: `at: 0`" });
+  }
+  list.forEach((message, i) => {
+    if (i > 0 && message.at < list[i - 1].at) {
+      ctx.addIssue({ code: "custom", path: [key, i, "at"], message: "`at` must not go down" });
+    }
+  });
+}
+
+/** Messages per conversation (each costs money, and the bot stores the step). */
+export const MAX_FLOW_MESSAGES = 10;
+
+/**
+ * The WhatsApp conversations of one vacancy, opt-in: omit the key to keep the
+ * feature off (no WhatsApp card, /extra 404s). Each list is a whole
+ * conversation, one entry per message, sent in order.
+ *
+ * - `exclusiveInfo`: before applying. The info a candidate finds nowhere else,
+ *   the opt-in question and the reminders to apply. Its photos and videos are
+ *   also the /extra page. Applying (through a WhatsApp link) ends it.
+ * - `afterApply`: after applying, to raise the chance of getting hired (what
+ *   happens next, a video, interview tips). Never mixes with `exclusiveInfo`:
+ *   no `{link}`, no `{sollicitanten}`, no opt-in, no link to the apply form.
+ *   Omitted = no WhatsApp card after applying.
+ */
+export const whatsappFlowsSchema = z
+  .object({
+    exclusiveInfo: z.array(whatsAppMessageSchema).min(1).max(MAX_FLOW_MESSAGES),
+    afterApply: z.array(whatsAppMessageSchema).min(1).max(MAX_FLOW_MESSAGES).optional(),
+  })
+  .strict()
+  .superRefine((flows, ctx) => {
+    checkTiming(flows.exclusiveInfo, "exclusiveInfo", ctx);
+    if (flows.afterApply) checkTiming(flows.afterApply, "afterApply", ctx);
+
+    // exclusiveInfo: one opt-in question; after it, the candidate can always stop.
+    const optIns = flows.exclusiveInfo.flatMap((message, i) => (actionsOf(message).includes("optIn") ? [i] : []));
+    if (optIns.length > 1) {
+      ctx.addIssue({ code: "custom", path: ["exclusiveInfo", optIns[1], "buttons"], message: "Only one message may ask `optIn`" });
+    }
+    flows.exclusiveInfo.forEach((message, i) => {
+      const actions = actionsOf(message);
+      if (actions.includes("optOut") && !actions.includes("optIn")) {
+        ctx.addIssue({ code: "custom", path: ["exclusiveInfo", i, "buttons"], message: "`optOut` only goes next to `optIn`" });
+      }
+      const last = i === flows.exclusiveInfo.length - 1;
+      const hasUrl = message.buttons?.some((button) => "url" in button) ?? false;
+      if (optIns.length && i > optIns[0] && !actions.includes("stop") && !(last && hasUrl)) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["exclusiveInfo", i, "buttons"],
+          message: "After `optIn` every message needs a `stop` button (the last one may have a url button instead)",
+        });
+      }
+    });
+
+    // afterApply: the candidate applied already.
+    flows.afterApply?.forEach((message, i) => {
+      const actions = actionsOf(message);
+      if (actions.includes("optIn") || actions.includes("optOut")) {
+        ctx.addIssue({ code: "custom", path: ["afterApply", i, "buttons"], message: "No `optIn`/`optOut` after applying" });
+      }
+      if (message.buttons?.some((button) => "to" in button && button.to === "apply")) {
+        ctx.addIssue({ code: "custom", path: ["afterApply", i, "buttons"], message: "No link to the apply form after applying" });
+      }
+      message.body.forEach((paragraph, p) => {
+        if (/\{(link|sollicitanten)\}/.test(paragraph)) {
+          ctx.addIssue({
+            code: "custom",
+            path: ["afterApply", i, "body", p],
+            message: "`{link}` and `{sollicitanten}` are for before applying",
+          });
+        }
+      });
+    });
+  });
 
 export const jobSchema = z
   .object({
@@ -707,8 +820,8 @@ export const jobSchema = z
      */
     faq: z.array(faqItemSchema).optional(),
 
-    /** Opt-in "Wat de vacature niet zegt" for this vacancy; omitted = feature off. */
-    notInVacancy: notInVacancySchema.optional(),
+    /** Opt-in WhatsApp conversations for this vacancy (before and after applying); omitted = feature off. */
+    whatsappFlows: whatsappFlowsSchema.optional(),
 
     vacationDays: z.number().optional(),
     promises: z.array(z.string()).default([]),
@@ -776,4 +889,7 @@ export const companySchema = z
   .strict();
 
 export type CompanyFrontmatter = z.infer<typeof companySchema>;
-export type NotInVacancy = z.infer<typeof notInVacancySchema>;
+export type WhatsappFlows = z.infer<typeof whatsappFlowsSchema>;
+export type WhatsAppMessage = z.infer<typeof whatsAppMessageSchema>;
+export type WhatsAppReplyButton = z.infer<typeof whatsAppReplyButton>;
+export type WhatsAppUrlButton = z.infer<typeof whatsAppUrlButton>;
