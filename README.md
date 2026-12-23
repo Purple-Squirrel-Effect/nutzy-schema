@@ -38,28 +38,36 @@ buttons, the carousel and the tracked apply link.
 
 | Key | Sent | JSON fields | Buttons (added by the bot) |
 | --- | --- | --- | --- |
-| `message1Welcome` | right away | `paragraphs` | – |
-| `message2OfficePhotos` | T0 + 2.5 h, carousel | `paragraphs`, `photos[]` (2-10 × `{ src, alt? }`) | "Solliciteer direct" on each card |
-| `message3TipsAndPermission` | T0 + 20 h | `paragraphs` (tips, then "may I message you again?") | "Ja, graag" / "Nee, bedankt" |
-| `message4ReadyToApplyReminder` | T0 + 23 h, only after "Ja, graag" | `paragraphs` | "Ik twijfel nog" / "Stop" |
-| `message5GoodEnoughReminder` | T0 + 47 h, only after "Ja, graag" | `paragraphs` | "Ik twijfel nog" / "Stop" |
+| `message1Welcome` | right away | `paragraphs`, with `{link}` | – |
+| `message2OfficePhotos` | T0 + 2.5 h, carousel | `paragraphs`, `photos[]` (2 or 3 × `{ src, alt? }`) | "Solliciteer direct" on each card |
+| `message3TipsAndPermission` | T0 + 20 h | `paragraphs`, with `{link}` (only the tips: the bot adds the question "may I message you again?") | "Ja, graag" / "Nee, bedankt" |
+| `message4ReadyToApplyReminder` | T0 + 23 h, only after "Ja, graag" | `paragraphs`, with `{link}` | "Ik twijfel nog" / "Stop" |
+| `message5GoodEnoughReminder` | T0 + 47 h, only after "Ja, graag" | `paragraphs`, with `{link}` | "Ik twijfel nog" / "Stop" |
 | `message6ShowInterestReminder` | T0 + 71 h, only after "Ja, graag" | `paragraphs` (the bot adds a line to similar jobs) | "Solliciteer direct" (link) |
+
+Every message but the first goes out at 08:00, 12:30 or 19:00. Applying through a WhatsApp link ends
+these messages and starts `afterApply`.
 
 ### `afterApply` (optional): after applying. T0 = the moment they applied. Omit it = no WhatsApp card after applying.
 
 | Key | Sent | JSON fields |
 | --- | --- | --- |
 | `message1ApplicationReceived` | right away | `paragraphs` |
-| `message2Video` | T0 + 2.5 h, the video with the text as caption | `video` (ebnd.nl filename or URL), `paragraphs` |
+| `message2Video` | T0 + 2.5 h, the video with the text as caption | `video` (ebnd.nl filename or URL, `.mp4`), `paragraphs` |
 | `message3InterviewTips` | T0 + 20 h | `paragraphs` |
 
 - `paragraphs`: one string per paragraph; the bot puts an empty line between them.
 - Placeholders: `{naam}` (first name, may be empty), `{vacature}`, `{bedrijf}`,
   `{groet}` (Goedemorgen / Hoi / Goedenavond, by the time it is sent),
-  `{link}` (the apply form, tagged per message; only in `exclusiveInfo`).
+  `{link}` (the apply form, tagged per message). `{link}` is required in messages 1, 3, 4 and 5 of
+  `exclusiveInfo` and not allowed anywhere else: 2 and 6 get an apply button.
   Any other `{…}` fails validation.
 - Max length (all paragraphs together): 1024 characters for a message with
-  buttons or media, 4096 for plain text.
+  buttons or media, 4096 for plain text. Placeholders count at the length they can get once filled
+  in (`{link}` = 260). Message 3 keeps 100 free for the question and message 6 330 for the line to
+  similar jobs.
+- Video: at most 16 MB, H.264 "Main" or "Baseline" without B-frames, AAC. The schema only checks `.mp4`;
+  `npm run upload-content-whatsapp` in Nutzy converts and uploads it.
 
 ```json
 "whatsappFlows": {
@@ -69,10 +77,10 @@ buttons, the carousel and the tracked apply link.
       "paragraphs": ["📸 Zo ziet het er binnen uit bij {bedrijf}."],
       "photos": [{ "src": "<cloudflare-image-uuid>" }, { "src": "<cloudflare-image-uuid>" }]
     },
-    "message3TipsAndPermission": { "paragraphs": ["💡 *Tips*\n✅ …", "Mag ik je de komende dagen nog appen?"] },
+    "message3TipsAndPermission": { "paragraphs": ["💡 *Tips*\n✅ …", "👉 {link}"] },
     "message4ReadyToApplyReminder": { "paragraphs": ["Klaar om te solliciteren? 🚀", "👉 {link}"] },
     "message5GoodEnoughReminder": { "paragraphs": ["Twijfel je of je genoeg kunt? …", "👉 {link}"] },
-    "message6ShowInterestReminder": { "paragraphs": ["Laat weten dat je interesse hebt! …", "👉 {link}"] }
+    "message6ShowInterestReminder": { "paragraphs": ["Laat weten dat je interesse hebt! …"] }
   },
   "afterApply": {
     "message1ApplicationReceived": { "paragraphs": ["Je sollicitatie is binnen ✅"] },

@@ -586,21 +586,63 @@ const INTERACTIVE_TEXT_MAX = 1024;
 const PLAIN_TEXT_MAX = 4096;
 const PARAGRAPH_BREAK = "\n\n";
 
-/** Just text, or text the bot sends with buttons or media (`max` = Meta's cap). */
-const textMessage = (max: number) =>
+/**
+ * How long a placeholder can get once the bot fills it in (the longest in our
+ * jobs, rounded up). The limits count these: a text that only gets too long
+ * with its link in would go out as two messages, and each one costs money.
+ */
+const FILLED_LENGTH: Record<(typeof WHATSAPP_PLACEHOLDERS)[number], number> = {
+  naam: 40,
+  vacature: 90,
+  bedrijf: 50,
+  groet: 12,
+  link: 260,
+};
+/** The question "may I message you again?" the bot adds under message 3. */
+const PERMISSION_QUESTION_LENGTH = 100;
+/** The line to similar jobs (with its link) the bot adds under message 6. */
+const SIMILAR_JOBS_LINE_LENGTH = 330;
+
+interface TextRules {
+  /** Meta's cap for this kind of message. */
+  max: number;
+  /**
+   * `required`: the text has the only way to apply. `never`: the bot adds the
+   * apply button, or they have already applied.
+   */
+  link: "required" | "never";
+  /** Characters the bot adds itself. */
+  reserved?: number;
+}
+
+const textMessage = (rules: TextRules) =>
   z
     .object({ paragraphs })
     .strict()
-    .superRefine((message, ctx) => checkLength(message.paragraphs, max, ctx));
+    .superRefine((message, ctx) => checkText(message.paragraphs, rules, ctx));
 
-function checkLength(list: string[], max: number, ctx: z.RefinementCtx) {
-  const length = list.join(PARAGRAPH_BREAK).length;
-  if (length > max) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["paragraphs"],
-      message: `Text is ${length} characters, WhatsApp allows ${max} here`,
-    });
+function checkText(list: string[], rules: TextRules, ctx: z.RefinementCtx) {
+  const issue = (message: string) =>
+    ctx.addIssue({ code: "custom", path: ["paragraphs"], message });
+
+  const text = list.join(PARAGRAPH_BREAK);
+  const length = WHATSAPP_PLACEHOLDERS.reduce(
+    (total, name) =>
+      total + (text.split(`{${name}}`).length - 1) * (FILLED_LENGTH[name] - `{${name}}`.length),
+    text.length + (rules.reserved ?? 0),
+  );
+  if (length > rules.max) {
+    issue(
+      `Text is up to ${length} characters once the bot has filled it in, WhatsApp allows ${rules.max} here`,
+    );
+  }
+
+  const hasLink = text.includes("{link}");
+  if (rules.link === "required" && !hasLink) {
+    issue("Needs `{link}`: this message has no apply button");
+  }
+  if (rules.link === "never" && hasLink) {
+    issue("No `{link}` here: the bot adds the apply button, or they have already applied");
   }
 }
 
@@ -610,81 +652,85 @@ function checkLength(list: string[], max: number, ctx: z.RefinementCtx) {
  * order (T0 = the candidate's first message). The JSON holds only the text
  * and the photos; the bot adds the timing and the buttons:
  *
- * | Key                            | Sent                              | Buttons (added by the bot)        |
- * | ------------------------------ | --------------------------------- | --------------------------------- |
- * | `message1Welcome`              | right away                        | –                                 |
- * | `message2OfficePhotos`         | T0 + 2.5 h, photos as a carousel  | "Solliciteer direct" on each card |
- * | `message3TipsAndPermission`    | T0 + 20 h                         | "Ja, graag" / "Nee, bedankt"      |
- * | `message4ReadyToApplyReminder` | T0 + 23 h, only after "Ja, graag" | "Ik twijfel nog" / "Stop"         |
- * | `message5GoodEnoughReminder`   | T0 + 47 h, only after "Ja, graag" | "Ik twijfel nog" / "Stop"         |
- * | `message6ShowInterestReminder` | T0 + 71 h, only after "Ja, graag" | "Solliciteer direct" (link)       |
+ * | Key                            | Sent from                         | `{link}` | Buttons (added by the bot)        |
+ * | ------------------------------ | --------------------------------- | -------- | --------------------------------- |
+ * | `message1Welcome`              | right away                        | required | –                                 |
+ * | `message2OfficePhotos`         | T0 + 2.5 h, photos as a carousel  | never    | "Solliciteer direct" on each card |
+ * | `message3TipsAndPermission`    | T0 + 20 h                         | required | "Ja, graag" / "Nee, bedankt"      |
+ * | `message4ReadyToApplyReminder` | T0 + 23 h, only after "Ja, graag" | required | "Ik twijfel nog" / "Stop"         |
+ * | `message5GoodEnoughReminder`   | T0 + 47 h, only after "Ja, graag" | required | "Ik twijfel nog" / "Stop"         |
+ * | `message6ShowInterestReminder` | T0 + 71 h, only after "Ja, graag" | never    | "Solliciteer direct" (link)       |
  *
- * Message 6 is the last: the bot adds a line linking to similar jobs under its
- * text, so don't end it with `👉 {link}`. Applying (through a WhatsApp link) ends
- * the flow.
+ * Every message but the first goes out at 08:00, 12:30 or 19:00: the first of
+ * those after its time, or earlier when WhatsApp's 24-hour window would close.
+ * The bot adds the question "may I message you again?" under message 3.
+ * Message 6 is the last: the bot adds a line linking to similar jobs under it.
+ * Applying through a WhatsApp link ends these messages and starts `afterApply`.
  */
 export const exclusiveInfoSchema = z
   .object({
-    message1Welcome: textMessage(PLAIN_TEXT_MAX),
+    message1Welcome: textMessage({ max: PLAIN_TEXT_MAX, link: "required" }),
     message2OfficePhotos: z
-      .object({ paragraphs, photos: z.array(whatsAppPhoto).min(2).max(10) })
+      .object({ paragraphs, photos: z.array(whatsAppPhoto).min(2).max(3) })
       .strict()
-      .superRefine((message, ctx) => checkLength(message.paragraphs, INTERACTIVE_TEXT_MAX, ctx)),
-    /** The tips, then the question "may I message you again?" as the last paragraph. */
-    message3TipsAndPermission: textMessage(INTERACTIVE_TEXT_MAX),
-    message4ReadyToApplyReminder: textMessage(INTERACTIVE_TEXT_MAX),
-    message5GoodEnoughReminder: textMessage(INTERACTIVE_TEXT_MAX),
-    message6ShowInterestReminder: textMessage(INTERACTIVE_TEXT_MAX),
+      .superRefine((message, ctx) =>
+        checkText(message.paragraphs, { max: INTERACTIVE_TEXT_MAX, link: "never" }, ctx),
+      ),
+    /** Only the tips: the bot adds the question "may I message you again?" with its buttons. */
+    message3TipsAndPermission: textMessage({
+      max: INTERACTIVE_TEXT_MAX,
+      link: "required",
+      reserved: PERMISSION_QUESTION_LENGTH,
+    }),
+    message4ReadyToApplyReminder: textMessage({ max: INTERACTIVE_TEXT_MAX, link: "required" }),
+    message5GoodEnoughReminder: textMessage({ max: INTERACTIVE_TEXT_MAX, link: "required" }),
+    message6ShowInterestReminder: textMessage({
+      max: INTERACTIVE_TEXT_MAX,
+      link: "never",
+      reserved: SIMILAR_JOBS_LINE_LENGTH,
+    }),
   })
   .strict();
 
 /**
  * After applying, to raise the chance of getting hired. One key per WhatsApp
- * message, in send order (T0 = the moment they applied). No buttons:
+ * message, in send order (T0 = the moment they applied, or started the chat
+ * after applying). No buttons and no `{link}`:
  *
- * | Key                           | Sent                                   |
- * | ----------------------------- | -------------------------------------- |
- * | `message1ApplicationReceived` | right away                             |
+ * | Key                           | Sent from                                      |
+ * | ----------------------------- | ---------------------------------------------- |
+ * | `message1ApplicationReceived` | right away                                     |
  * | `message2Video`               | T0 + 2.5 h, the video with the text as caption |
- * | `message3InterviewTips`       | T0 + 20 h                              |
- *
- * Never mixes with `exclusiveInfo`: no `{link}`.
+ * | `message3InterviewTips`       | T0 + 20 h                                      |
  */
 export const afterApplySchema = z
   .object({
-    message1ApplicationReceived: textMessage(PLAIN_TEXT_MAX),
+    message1ApplicationReceived: textMessage({ max: PLAIN_TEXT_MAX, link: "never" }),
     message2Video: z
       .object({
-        /** ebnd.nl filename or URL; mp4, max 16 MB. */
-        video: z.string().trim().min(1),
+        /**
+         * ebnd.nl filename or URL. Not checked here: at most 16 MB, H.264 "Main" or
+         * "Baseline" without B-frames (Android can't play "High" with them) and AAC.
+         */
+        video: z.string().trim().regex(/.\.mp4$/i, "Must be an .mp4 file"),
         paragraphs,
       })
       .strict()
-      .superRefine((message, ctx) => checkLength(message.paragraphs, INTERACTIVE_TEXT_MAX, ctx)),
-    message3InterviewTips: textMessage(PLAIN_TEXT_MAX),
+      .superRefine((message, ctx) =>
+        checkText(message.paragraphs, { max: INTERACTIVE_TEXT_MAX, link: "never" }, ctx),
+      ),
+    message3InterviewTips: textMessage({ max: PLAIN_TEXT_MAX, link: "never" }),
   })
-  .strict()
-  .superRefine((flow, ctx) => {
-    for (const [key, message] of Object.entries(flow)) {
-      message.paragraphs.forEach((paragraph, p) => {
-        if (paragraph.includes("{link}")) {
-          ctx.addIssue({
-            code: "custom",
-            path: [key, "paragraphs", p],
-            message: "`{link}` is for before applying",
-          });
-        }
-      });
-    }
-  });
+  .strict();
 
 /**
  * The WhatsApp conversations of one vacancy, opt-in: omit the key to keep the
- * feature off (no WhatsApp card, the bot answers with its fallback).
+ * feature off (no WhatsApp card, no flow).
  *
  * - `exclusiveInfo`: before applying (6 messages, see `exclusiveInfoSchema`).
- * - `afterApply`: after applying (3 messages, see `afterApplySchema`).
- *   Omitted = no WhatsApp card after applying.
+ * - `afterApply`: after applying (3 messages, see `afterApplySchema`). Omitted =
+ *   no WhatsApp card after applying; who applies through a WhatsApp link then
+ *   only gets the bot's own one-line confirmation.
  */
 export const whatsappFlowsSchema = z
   .object({
